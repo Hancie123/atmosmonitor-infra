@@ -1,0 +1,14 @@
+# Copy to terraform.tfvars (git-ignored) and adjust.
+subscription_id = "00000000-0000-0000-0000-000000000000"
+location        = "westeurope"
+environment     = "dev"
+
+# Images pushed by .github/workflows/ci.yml
+image_registry = "ghcr.io/<your-github-username>"
+image_tag      = "latest"
+
+# Only needed if the GHCR packages are private (a PAT with read:packages)
+# registry_username = "<your-github-username>"
+# registry_password = "ghp_..."
+
+# alert_webhook_url = "https://hooks.slack.com/services/..."

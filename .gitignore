@@ -1,0 +1,22 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
+crash.log
+*.tfplan
+
+# Load test artefacts
+loadtest/devices.json
+loadtest/results/*
+!loadtest/results/.gitkeep
+
+.DS_Store
+.vscode/
+.idea/

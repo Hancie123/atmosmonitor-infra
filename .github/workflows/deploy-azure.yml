@@ -1,0 +1,111 @@
+name: Deploy (Azure Container Apps)
+
+# Manual on purpose: deploying creates billable cloud resources.
+# One-time setup (see README → "Deploy to Azure"):
+#   secrets: AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID   (OIDC federated credential, no passwords)
+#            TFSTATE_RESOURCE_GROUP, TFSTATE_STORAGE_ACCOUNT            (remote Terraform state)
+#            REGISTRY_TOKEN (optional, only if the GHCR packages are private)
+#            ALERT_WEBHOOK_URL (optional)
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (e.g. sha-abc1234 or latest)"
+        required: true
+        default: latest
+      environment:
+        description: "Environment name"
+        required: true
+        default: dev
+      action:
+        description: "apply or destroy"
+        required: true
+        default: apply
+        type: choice
+        options: [apply, destroy]
+
+permissions:
+  id-token: write # OIDC login to Azure
+  contents: read
+
+concurrency:
+  group: deploy-azure-${{ inputs.environment }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: azure-${{ inputs.environment }}
+    defaults:
+      run:
+        working-directory: terraform/azure
+    env:
+      TF_IN_AUTOMATION: "true"
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_subscription_id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      TF_VAR_environment: ${{ inputs.environment }}
+      TF_VAR_image_tag: ${{ inputs.image_tag }}
+      TF_VAR_registry_password: ${{ secrets.REGISTRY_TOKEN }}
+      TF_VAR_alert_webhook_url: ${{ secrets.ALERT_WEBHOOK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: Registry settings
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "TF_VAR_image_registry=ghcr.io/${owner}" >> "$GITHUB_ENV"
+          if [ -n "${TF_VAR_registry_password}" ]; then echo "TF_VAR_registry_username=${owner}" >> "$GITHUB_ENV"; fi
+
+      - name: Terraform init
+        run: |
+          terraform init -input=false \
+            -backend-config="resource_group_name=${{ secrets.TFSTATE_RESOURCE_GROUP }}" \
+            -backend-config="storage_account_name=${{ secrets.TFSTATE_STORAGE_ACCOUNT }}" \
+            -backend-config="container_name=tfstate" \
+            -backend-config="key=atmosmonitor-${{ inputs.environment }}.tfstate" \
+            -backend-config="use_oidc=true"
+
+      - name: Terraform ${{ inputs.action }}
+        run: terraform ${{ inputs.action }} -input=false -auto-approve
+
+      - name: Run database migrations (release job)
+        if: inputs.action == 'apply'
+        run: |
+          rg="$(terraform output -raw resource_group)"
+          execution="$(az containerapp job start --name migrate --resource-group "$rg" --query name -o tsv)"
+          echo "Started migration execution ${execution}"
+          for _ in $(seq 1 60); do
+            status="$(az containerapp job execution show --name migrate --resource-group "$rg" --job-execution-name "$execution" --query properties.status -o tsv)"
+            echo "status: ${status}"
+            case "$status" in
+              Succeeded) exit 0 ;;
+              Failed|Stopped|Degraded) echo "::error::Migration job ${status}"; exit 1 ;;
+            esac
+            sleep 10
+          done
+          echo "::error::Timed out waiting for migrations"; exit 1
+
+      - name: Smoke test
+        if: inputs.action == 'apply'
+        run: |
+          url="$(terraform output -raw public_url)"
+          echo "### Deployed to ${url}" >> "$GITHUB_STEP_SUMMARY"
+          for _ in $(seq 1 30); do
+            if curl -fsS "${url}/health" > /dev/null && curl -fsS "${url}/" | grep -q 'id="root"'; then echo "backend healthy and frontend served behind the gateway"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::${url} did not become healthy"; exit 1

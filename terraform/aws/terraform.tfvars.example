@@ -1,0 +1,17 @@
+# Copy to terraform.tfvars (git-ignored) and adjust.
+region      = "eu-west-1"
+environment = "dev"
+
+# Images pushed by .github/workflows/ci.yml
+image_registry = "ghcr.io/<your-github-username>"
+image_tag      = "latest"
+
+# Only needed if the GHCR packages are private (a PAT with read:packages)
+# registry_username = "<your-github-username>"
+# registry_password = "ghp_..."
+
+# Optional HTTPS: an ACM certificate for your domain (then point a CNAME at the ALB)
+# certificate_arn = "arn:aws:acm:eu-west-1:123456789012:certificate/..."
+# public_url      = "https://atmos.example.com"
+
+# alert_webhook_url = "https://hooks.slack.com/services/..."

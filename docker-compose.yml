@@ -1,0 +1,202 @@
+# AtmosMonitor: full stack (local / single host)
+#
+# Builds each image from its own repository, cloned next to this one:
+#
+#   ../atmosmonitor            backend (Laravel "core")
+#   ../atmosmonitor-frontend   React SPA
+#   ../atmosmonitor-services   gateway, ingestion, processor, alerts
+#
+#   cp .env.example .env      # then fill in the secrets
+#   docker compose up -d --build
+#
+#   Website / admin   http://localhost:8080          (through the gateway: SPA + /api)
+#   Device API        http://localhost:8080/api/v1   (gateway routes it to ingestion)
+#   RabbitMQ UI       http://localhost:15672
+#
+# Scale the queue consumers horizontally:
+#   docker compose up -d --scale processor=3
+#
+#   Browser ──▶ gateway ──▶ frontend (SPA) / core (/api, /sanctum)
+#   ESP32 ──▶ gateway ──▶ ingestion ──▶ [telemetry queue] ──▶ processor ──▶ core ──▶ MySQL (atmosmonitor)
+#                │                                              │
+#                                                               └──▶ [alerts queue] ──▶ alerts ──▶ MySQL (alerts)
+#
+# The backend repository's own docker-compose.yml runs the monolith alone, as the baseline for comparison.
+
+x-core-env: &core-env
+  APP_NAME: AtmosMonitor
+  APP_ENV: ${APP_ENV:-production}
+  APP_DEBUG: ${APP_DEBUG:-false}
+  APP_KEY: ${APP_KEY:?APP_KEY must be set (php artisan key:generate --show)}
+  APP_URL: ${APP_URL:-http://localhost:8080}
+  LOG_CHANNEL: stderr
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  DB_CONNECTION: mysql
+  DB_HOST: mysql
+  DB_PORT: 3306
+  DB_DATABASE: ${DB_DATABASE:-atmosmonitor}
+  DB_USERNAME: ${DB_USERNAME:-atmos}
+  DB_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD must be set}
+  SESSION_DRIVER: database
+  CACHE_STORE: database
+  QUEUE_CONNECTION: database
+  INERTIA_SSR_ENABLED: "false"
+  SANCTUM_STATEFUL_DOMAINS: ${SANCTUM_STATEFUL_DOMAINS:-localhost:8080,localhost:5173}
+  ATMOS_INTERNAL_TOKEN: ${ATMOS_INTERNAL_TOKEN:?ATMOS_INTERNAL_TOKEN must be set}
+  ATMOS_ALERTS_URL: http://alerts:3002
+
+x-node-env: &node-env
+  BROKER_DRIVER: rabbitmq
+  RABBITMQ_URL: amqp://${RABBITMQ_USER:-atmos}:${RABBITMQ_PASSWORD:?RABBITMQ_PASSWORD must be set}@rabbitmq:5672
+  CORE_URL: http://core:8080
+  ATMOS_INTERNAL_TOKEN: ${ATMOS_INTERNAL_TOKEN}
+  LOG_PRETTY: ${LOG_PRETTY:-false}
+
+services:
+  gateway:
+    build: ${SERVICES_REPO:-../atmosmonitor-services}/gateway
+    image: ${IMAGE_PREFIX:-atmos}-gateway:${IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      CORE_UPSTREAM: core:8080
+      INGESTION_UPSTREAM: ingestion:3000
+      FRONTEND_UPSTREAM: frontend:8080
+    ports:
+      - "${APP_PORT:-8080}:8080"
+    depends_on:
+      core:
+        condition: service_healthy
+      ingestion:
+        condition: service_healthy
+      frontend:
+        condition: service_healthy
+
+  frontend:
+    build: ${FRONTEND_REPO:-../atmosmonitor-frontend}
+    image: ${IMAGE_PREFIX:-atmos}-frontend:${IMAGE_TAG:-local}
+    restart: unless-stopped
+
+  core:
+    build:
+      context: ${BACKEND_REPO:-../atmosmonitor}
+      target: runtime
+    image: ${IMAGE_PREFIX:-atmos}-core:${IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *core-env
+      RUN_MIGRATIONS: "true"
+    depends_on:
+      mysql:
+        condition: service_healthy
+
+  scheduler:
+    image: ${IMAGE_PREFIX:-atmos}-core:${IMAGE_TAG:-local}
+    restart: unless-stopped
+    command: ["php", "artisan", "schedule:work"]
+    environment:
+      <<: *core-env
+    healthcheck:
+      disable: true
+    depends_on:
+      core:
+        condition: service_healthy
+
+  ingestion:
+    build:
+      context: ${SERVICES_REPO:-../atmosmonitor-services}
+      args:
+        SERVICE: ingestion
+    image: ${IMAGE_PREFIX:-atmos}-ingestion:${IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *node-env
+      PORT: 3000
+      DEVICE_RATE_LIMIT: ${DEVICE_RATE_LIMIT:-30}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  processor:
+    build:
+      context: ${SERVICES_REPO:-../atmosmonitor-services}
+      args:
+        SERVICE: processor
+    image: ${IMAGE_PREFIX:-atmos}-processor:${IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *node-env
+      PORT: 3001
+      PROCESSOR_CONCURRENCY: ${PROCESSOR_CONCURRENCY:-10}
+      ALERT_AQI_THRESHOLD: ${ALERT_AQI_THRESHOLD:-101}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      core:
+        condition: service_healthy
+
+  alerts:
+    build:
+      context: ${SERVICES_REPO:-../atmosmonitor-services}
+      args:
+        SERVICE: alerts
+    image: ${IMAGE_PREFIX:-atmos}-alerts:${IMAGE_TAG:-local}
+    restart: unless-stopped
+    environment:
+      <<: *node-env
+      PORT: 3002
+      ALERTS_DB_HOST: mysql
+      ALERTS_DB_DATABASE: ${ALERTS_DB_DATABASE:-alerts}
+      ALERTS_DB_USERNAME: ${ALERTS_DB_USERNAME:-alerts}
+      ALERTS_DB_PASSWORD: ${ALERTS_DB_PASSWORD:?ALERTS_DB_PASSWORD must be set}
+      ALERT_COOLDOWN_MINUTES: ${ALERT_COOLDOWN_MINUTES:-60}
+      ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+      mysql:
+        condition: service_healthy
+
+  rabbitmq:
+    image: rabbitmq:4.1-management-alpine
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-atmos}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "${RABBITMQ_UI_PORT:-15672}:15672"
+    volumes:
+      - rabbitmq-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:-atmosmonitor}
+      MYSQL_USER: ${DB_USERNAME:-atmos}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:?DB_ROOT_PASSWORD must be set}
+      ALERTS_DB_DATABASE: ${ALERTS_DB_DATABASE:-alerts}
+      ALERTS_DB_USERNAME: ${ALERTS_DB_USERNAME:-alerts}
+      ALERTS_DB_PASSWORD: ${ALERTS_DB_PASSWORD}
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./mysql/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "${DB_FORWARD_PORT:-33060}:3306"
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  mysql-data:
+  rabbitmq-data:
