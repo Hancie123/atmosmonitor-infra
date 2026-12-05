@@ -1,0 +1,65 @@
+# gateway: the single public entry point (nginx).
+#   /api/v1/telemetry, /api/v1/device  → ingestion
+#   /api/internal/*                    → 404
+#   /api/*, /sanctum/*, /up, /health   → core
+#   everything else                    → frontend
+apiVersion: v1
+kind: Service
+metadata:
+  name: gateway
+spec:
+  type: LoadBalancer
+  selector:
+    app: gateway
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gateway
+  template:
+    metadata:
+      labels:
+        app: gateway
+        tier: edge
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 101
+      containers:
+        - name: gateway
+          image: atmos-gateway
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # nginx's resolver does not use DNS search domains, so upstreams are fully qualified.
+            - name: CORE_UPSTREAM
+              value: core.atmosmonitor.svc.cluster.local:8080
+            - name: INGESTION_UPSTREAM
+              value: ingestion.atmosmonitor.svc.cluster.local:3000
+            - name: FRONTEND_UPSTREAM
+              value: frontend.atmosmonitor.svc.cluster.local:8080
+            - name: GATEWAY_RATE_LIMIT
+              value: 20r/s
+            - name: GATEWAY_RATE_BURST
+              value: "40"
+          resources:
+            requests: { cpu: 50m, memory: 32Mi }
+            limits: { memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+          readinessProbe:
+            httpGet: { path: /gateway/health, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /gateway/health, port: http }
+            periodSeconds: 30

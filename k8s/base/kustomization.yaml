@@ -1,0 +1,38 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: atmosmonitor
+
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: atmosmonitor
+    includeSelectors: false
+
+resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - config.yaml
+  - mysql.yaml
+  - rabbitmq.yaml
+  - core.yaml
+  - core-cronjobs.yaml
+  - ingestion.yaml
+  - processor.yaml
+  - alerts.yaml
+  - frontend.yaml
+  - gateway.yaml
+  - network-policies.yaml
+
+configMapGenerator:
+  - name: mysql-init
+    files:
+      - mysql-init/01-alerts-database.sh
+
+# Images are referenced by short name here; each overlay maps them to a registry and tag.
+images:
+  - name: atmosmonitor
+  - name: atmos-frontend
+  - name: atmos-gateway
+  - name: atmos-ingestion
+  - name: atmos-processor
+  - name: atmos-alerts

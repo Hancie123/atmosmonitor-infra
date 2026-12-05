@@ -1,0 +1,7 @@
+# Event-driven autoscaling for the queue worker. Requires KEDA in the cluster
+# (AKS: `az aks update --enable-keda`, done by scripts/aks-create.sh).
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+resources:
+  - processor-scaledobject.yaml

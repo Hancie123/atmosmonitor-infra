@@ -1,9 +1,10 @@
-# AtmosMonitor — Infrastructure
+# AtmosMonitor — Infrastructure (Kubernetes on Azure)
 
-Infrastructure as code and deployment for AtmosMonitor:
-- Terraform for **Azure Container Apps** and **AWS ECS Fargate**;
-- the GitHub Actions deploy workflows;
-- a Docker Compose file that runs the whole system on one machine;
+Deployment of AtmosMonitor on **Azure Kubernetes Service (AKS)**. Contents:
+- Kubernetes manifests, assembled with Kustomize, which is built into `kubectl`;
+- `az` CLI scripts that create the cluster;
+- a GitHub Actions deploy workflow;
+- a Docker Compose file for running everything without Kubernetes;
 - k6 load tests.
 
 | Repository | Image(s) |
@@ -16,126 +17,156 @@ Infrastructure as code and deployment for AtmosMonitor:
 
 Each application repository builds and publishes its own images to GHCR. This repository only **deploys** them, by image tag.
 
-## Architecture
+## Architecture on the cluster
 
 ```
-                    ┌──────────── gateway (nginx on Azure / local, ALB rules on AWS) ────────────┐
- Browser ──HTTPS──▶ │ /api/v1/telemetry, /api/v1/device   → ingestion (NestJS)                   │
- ESP32 ────HTTPS──▶ │ /api/internal/*                     → 404                                  │
-                    │ /api/*, /sanctum/*, /up, /health    → core (Laravel backend)               │
-                    │ everything else                     → frontend (React SPA, nginx)          │
-                    └────────────────────────────────────────────────────────────────────────────┘
- ingestion ──▶ [telemetry queue + DLQ] ──▶ processor ──▶ core ──▶ MySQL (atmosmonitor)
-                                              └──▶ [alerts queue + DLQ] ──▶ alerts ──▶ MySQL (alerts)
+Internet ──▶ Azure Load Balancer ──▶ Service gateway (LoadBalancer, http://<label>.<region>.cloudapp.azure.com)
+                                        │  nginx routing
+              ┌─────────────────────────┼──────────────────────────┬──────────────────────────┐
+              ▼ everything else         ▼ /api/*, /sanctum/*       ▼ /api/v1/telemetry,device  ✕ /api/internal/*
+        Deployment frontend       Deployment core (+HPA)     Deployment ingestion (+HPA)
+        (React SPA, nginx)        (Laravel)                         │
+                                    │   ▲                            ▼
+                                    │   └────── internal API ── Deployment processor ◀── KEDA (queue length, 0→10)
+                                    ▼                                │        ▲
+                              StatefulSet mysql ◀── alerts ◀── StatefulSet rabbitmq (telemetry, alerts + DLQs)
+                              (atmosmonitor + alerts schemas)
+
+CronJob sync (hourly) · CronJob prune (daily) · Job migrate (every deploy)
 ```
 
-The SPA and the API share one public origin. The admin panel's Sanctum cookie session therefore needs no CORS and no third-party cookies.
-
-## Run everything locally
-
-Clone the repositories side by side:
+| Kubernetes object | What it gives the design |
+|---|---|
+| `Deployment` + `Service` per microservice | Independent deployment, rolling updates, service discovery by DNS |
+| `HorizontalPodAutoscaler` (core, ingestion) | Scaling on CPU |
+| KEDA `ScaledObject` (processor) | Event-driven scaling on RabbitMQ backlog, **down to zero** (queue-based load levelling) |
+| `StatefulSet` + `PersistentVolumeClaim` (MySQL, RabbitMQ) | Stable identity and Azure Disk storage for stateful components |
+| `CronJob` (sync, prune) | Cloud-native scheduling instead of an always-on scheduler process |
+| `Job` (migrate) | Release step, run on every deploy before traffic shifts |
+| `NetworkPolicy` (default deny) | Zero-trust pod-to-pod rules: only the gateway is reachable from outside, and MySQL only from core and alerts |
+| `ConfigMap` / `Secret` | 12-factor configuration. Secrets are generated in-cluster and never stored in Git |
+| Readiness and liveness probes | Traffic goes only to ready pods. Hung pods restart automatically |
+| `securityContext` | Non-root containers, no privilege escalation, read-only root filesystem for the NestJS services |
 
 ```
-atmosmonitor/              backend
-atmosmonitor-frontend/
-atmosmonitor-services/
-atmosmonitor-infra/        ← run commands here
+k8s/
+  base/                 every workload, shared by all environments
+  components/keda/      ScaledObject for the processor (needs KEDA)
+  overlays/local/       Docker Desktop Kubernetes: local images, gateway on localhost:8080
+  overlays/azure/       AKS: GHCR images, KEDA, Azure load balancer settings
+  jobs/migrate.yaml     release job, run by scripts/deploy.sh
+scripts/
+  aks-create.sh         create the cluster (az CLI)
+  deploy.sh             secrets, image tag, apply, migrations, rollout checks
+  aks-delete.sh         delete everything
 ```
 
-```bash
-cp .env.example .env        # fill APP_KEY, passwords and ATMOS_INTERNAL_TOKEN
-make up                     # http://localhost:8080 (SPA + API); RabbitMQ UI on :15672
-make admin EMAIL=you@example.com
-make scale N=3              # three processor replicas competing on one queue
-```
+## Deploy to Azure (AKS)
 
-If the repositories live elsewhere, change `BACKEND_REPO`, `FRONTEND_REPO` and `SERVICES_REPO` in `.env`.
+You need the [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli) and `kubectl` (`az aks install-cli`).
 
-## Deploy to Azure (Container Apps)
+**1. Publish the images.** Push to `main` in the frontend, backend and services repositories. Their CI pushes `ghcr.io/hancie123/<image>:latest` and `:sha-<commit>`. In GitHub → Packages, make the six packages **public**, or later pass `GHCR_TOKEN` (a token with `read:packages`).
 
-[terraform/azure](terraform/azure) creates:
-- a VNet and a Container Apps environment (Consumption plan);
-- the apps: `gateway` (the only public HTTPS endpoint), `frontend`, `core`, `ingestion` and `alerts` (internal), and `processor` (no ingress, **KEDA scale-to-zero on queue length**);
-- Container Apps Jobs: `migrate`, hourly `sync` and daily `prune`;
-- Service Bus (Basic) with `telemetry` and `alerts` queues and built-in DLQs;
-- a user-assigned managed identity per service, with queue-scoped roles;
-- MySQL Flexible Server (B1ms) on a private subnet, with two databases;
-- a Log Analytics workspace.
+**2. Create the cluster (one-time, 5–10 minutes):**
 
 ```bash
 az login
-cd terraform/azure
-cp terraform.tfvars.example terraform.tfvars      # subscription_id, image_registry = ghcr.io/<you>
-rm backend.tf                                      # local state for a first try (keep it for CI)
-terraform init && terraform apply
-$(terraform output -raw migrate_command)           # run migrations
-terraform output create_admin_command              # then run the printed command
+scripts/aks-create.sh                     # defaults: westeurope, 2 × Standard_B2s nodes, autoscaling 1-3
 ```
 
-## Deploy to AWS (ECS Fargate)
+This creates:
+- a Free-tier AKS control plane;
+- Azure CNI overlay with Cilium, which enforces the NetworkPolicies;
+- the **KEDA add-on**;
+- managed identity.
 
-[terraform/aws](terraform/aws) creates:
-- a VPC across 2 AZs;
-- an ALB with path routing (the AWS API gateway): API paths go to `core`, device paths to `ingestion`, and everything else to `frontend`;
-- an ECS cluster running `frontend`, `core`, `ingestion`, `processor` and `alerts`, connected by **Service Connect**;
-- SQS queues with redrive DLQs;
-- RDS MySQL 8.4 (`db.t4g.micro`, TLS enforced);
-- Secrets Manager and a per-service IAM task role;
-- autoscaling: ALB requests for ingestion, CPU for core, **SQS backlog step scaling** for processor;
-- DLQ alarms;
-- EventBridge Scheduler jobs for `sync` and `prune`.
+**3. Deploy:**
 
 ```bash
-aws configure            # or: aws sso login
-cd terraform/aws
-cp terraform.tfvars.example terraform.tfvars      # image_registry = ghcr.io/<you>
-rm backend.tf                                      # local state for a first try (keep it for CI)
-terraform init && terraform apply
-eval "$(terraform output -raw migrate_command)"    # run migrations as a one-off task
+DNS_LABEL=atmos-<yourname> LOCATION=westeurope scripts/deploy.sh azure     # or: make aks-deploy DNS_LABEL=...
+kubectl -n atmosmonitor exec -it deploy/core -- php artisan atmos:admin you@example.com
 ```
 
-## CI/CD
+The site is served at `http://atmos-<yourname>.westeurope.cloudapp.azure.com`. Point the ESP32 firmware's `ATMOS_API_URL` there too.
 
-1. Push to `main` in each application repository. Its CI tests the code and publishes images to GHCR, tagged `sha-<commit>` and `latest`. Make the packages public, or set the `REGISTRY_TOKEN` secret here.
-2. Here, [ci.yml](.github/workflows/ci.yml) checks `terraform fmt` / `validate` for both clouds and validates the Compose file.
-3. From the Actions tab, run **Deploy (Azure Container Apps)** or **Deploy (AWS ECS Fargate)** with an image tag. Both:
-   - log in with **OIDC** (no stored cloud keys);
-   - run `terraform apply`;
-   - run migrations as a release step;
-   - smoke-test `/health` (backend) and `/` (frontend).
+The first deploy generates `atmos-secrets` inside the cluster: APP_KEY, the database and RabbitMQ passwords, and the internal token. Later deploys keep it, because the database volumes depend on those passwords.
 
-   Secrets:
-   - **Azure:** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`, `TFSTATE_RESOURCE_GROUP` and `TFSTATE_STORAGE_ACCOUNT`. The app registration needs a federated credential for this repository, and either Owner or Contributor plus User Access Administrator.
-   - **AWS:** `AWS_DEPLOY_ROLE_ARN` (an IAM role trusting `token.actions.githubusercontent.com` for this repository) and `TFSTATE_BUCKET`, plus the repository variable `AWS_REGION`.
-4. Tear down with the same workflow and `action: destroy`. **Destroy coursework environments when you are not using them.**
+**4. Watch it work:**
+
+```bash
+make aks-status                                   # pods, services, HPAs, the KEDA ScaledObject, CronJobs
+kubectl -n atmosmonitor logs -f deploy/processor
+make loadtest URL=http://atmos-<yourname>.westeurope.cloudapp.azure.com RPS=200
+kubectl -n atmosmonitor get pods -w               # the processor scales out as the queue grows
+```
+
+**5. Stop paying when you are done:**
+
+```bash
+scripts/aks-delete.sh                             # deletes the resource group, cluster, disks and IP
+# or pause it: az aks stop -g rg-atmosmonitor -n aks-atmosmonitor   (then az aks start)
+```
+
+### Deploy from GitHub Actions
+
+[deploy-aks.yml](.github/workflows/deploy-aks.yml) is a manual workflow: Actions → **Deploy (Azure Kubernetes Service)** → image tag. It logs in with **OIDC** (no stored passwords), runs `scripts/deploy.sh azure <tag>` and smoke-tests `/health` and `/`.
+
+One-time setup:
+- **Secrets:** `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`. The client ID is from an app registration with a federated credential for this repository's `azure` environment and the *Azure Kubernetes Service Cluster User Role* on the cluster. Optionally add `GHCR_TOKEN` and `ALERT_WEBHOOK_URL`.
+- **Variables:** `DNS_LABEL`, plus `AKS_LOCATION`, `AKS_RESOURCE_GROUP` and `AKS_CLUSTER` if you changed the defaults.
+
+## Run on Kubernetes locally (Docker Desktop)
+
+Enable Kubernetes in Docker Desktop, clone the repositories side by side, then:
+
+```bash
+kubectl config use-context docker-desktop
+make k8s-local                       # docker compose build + scripts/deploy.sh local → http://localhost:8080
+```
+
+The local overlay skips KEDA, so the processor stays at one replica.
+
+## Run without Kubernetes (Docker Compose)
+
+```bash
+cp .env.example .env                 # fill APP_KEY, passwords and ATMOS_INTERNAL_TOKEN
+make up                              # http://localhost:8080; RabbitMQ UI on :15672
+make admin EMAIL=you@example.com
+```
+
+The images are built from the sibling repositories: `../atmosmonitor`, `../atmosmonitor-frontend` and `../atmosmonitor-services`. If they live elsewhere, change the paths in `.env`.
 
 ## Load testing (k6)
 
 ```bash
 # in the backend repository: create simulated devices and write their tokens here
 php artisan atmos:loadtest:devices 200 --output=../atmosmonitor-infra/loadtest/devices.json
+# (on AKS: run it in the core pod with kubectl exec, then kubectl cp the file out)
 
 make loadtest URL=http://localhost:8080 RPS=200
 ```
 
-Run the same test against:
+Compare three setups:
 - the monolith (the backend's own `docker-compose.yml`);
-- the local microservice stack;
-- the Azure deployment;
-- the AWS deployment.
+- the Compose microservice stack;
+- AKS.
 
-Compare p95 latency, throughput, queue depth, time to drain and replica counts.
+Measure p95 latency, throughput, queue depth, time to drain, and the processor's replica count under KEDA.
 
-## Cost and security trade-offs
+## Trade-offs (for the report)
 
 | Decision | Why | Production alternative |
 |---|---|---|
-| AWS tasks in public subnets with public IPs (no NAT) | Saves about $32/month per NAT gateway. Security groups only admit the ALB and peer services | Private subnets plus a NAT gateway or VPC endpoints |
-| Services use the DB admin login in the cloud | Terraform can't create MySQL users on a private server without a network path | Per-service least-privilege users (done locally in `mysql/init`) |
-| Shared DB server, separate schemas | One managed server instead of two | A server per service |
-| Shared internal bearer token | Simple, rotatable service-to-service auth | mTLS, or workload-identity tokens |
-| Service Bus Basic; KEDA uses a SAS rule | Cheapest tier; KEDA needs the queue's runtime properties | Standard tier plus workload-identity KEDA auth |
+| MySQL and RabbitMQ run **in the cluster** (StatefulSets on Azure Disk) | One portable set of manifests, everything is Kubernetes, lowest cost | Azure Database for MySQL Flexible Server and Azure Service Bus. The services already support Service Bus (`BROKER_DRIVER=servicebus`) |
+| Single MySQL and RabbitMQ replica | Coursework budget | Replicated MySQL (operator or managed) and a RabbitMQ cluster (Cluster Operator) |
+| HTTP only, on the Azure DNS label | No domain or certificate needed | AKS application routing add-on or ingress-nginx, with cert-manager and Let's Encrypt for HTTPS |
+| Free-tier control plane, B-series nodes | Cheapest AKS configuration | Standard tier (uptime SLA), separate system and user node pools |
+| Shared internal bearer token | Simple, rotatable service-to-service auth | mTLS through a service mesh (Istio add-on) or workload identity |
+| Secrets generated into a Kubernetes Secret | No secret ever touches Git or CI logs | Azure Key Vault through the Secrets Store CSI driver |
 
-Rough idle cost (estimates only; check the pricing calculators):
-- **Azure:** about $15–30/month.
-- **AWS:** about $50–65/month. On new accounts, RDS and part of the ALB fall in the 12-month free tier.
+**Rough cost** (estimate only; check the Azure pricing calculator):
+- 2 × Standard_B2s nodes: about $60–70/month running.
+- The Free-tier control plane costs nothing.
+- Add a few dollars for disks and the public IP.
+
+Stop the cluster (`az aks stop`) or delete it when you are not using it.

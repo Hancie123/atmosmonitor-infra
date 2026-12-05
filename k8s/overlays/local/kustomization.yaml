@@ -1,0 +1,44 @@
+# Local cluster (Docker Desktop Kubernetes, or kind/minikube after loading the images).
+# Uses the images built by `docker compose build` and exposes the gateway on http://localhost:8080.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+configMapGenerator:
+  - name: atmos-public
+    namespace: atmosmonitor
+    options:
+      disableNameSuffixHash: true
+    literals:
+      - APP_URL=http://localhost:8080
+      - SANCTUM_STATEFUL_DOMAINS=localhost:8080,localhost:5173
+
+images:
+  - name: atmosmonitor
+    newName: atmos-core
+    newTag: local
+  - name: atmos-frontend
+    newTag: local
+  - name: atmos-gateway
+    newTag: local
+  - name: atmos-ingestion
+    newTag: local
+  - name: atmos-processor
+    newTag: local
+  - name: atmos-alerts
+    newTag: local
+
+patches:
+  # One replica each is plenty on a laptop.
+  - target: { kind: Deployment, name: "frontend|gateway" }
+    patch: |
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target: { kind: Service, name: gateway }
+    patch: |
+      - op: replace
+        path: /spec/ports/0/port
+        value: 8080

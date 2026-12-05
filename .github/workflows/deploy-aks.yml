@@ -1,0 +1,66 @@
+name: Deploy (Azure Kubernetes Service)
+
+# Manual on purpose. Create the cluster once with scripts/aks-create.sh, then deploy any image tag here.
+#
+# Secrets:   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID   (OIDC federated credential, no passwords)
+#            GHCR_TOKEN (optional, only if the GHCR packages are private; needs read:packages)
+#            ALERT_WEBHOOK_URL (optional, used on the first deploy)
+# Variables: AKS_RESOURCE_GROUP (default rg-atmosmonitor), AKS_CLUSTER (default aks-atmosmonitor),
+#            AKS_LOCATION (default westeurope), DNS_LABEL (required, globally unique within the region)
+on:
+  workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "Image tag to deploy (e.g. sha-abc1234 or latest)"
+        required: true
+        default: latest
+
+permissions:
+  id-token: write # OIDC login to Azure
+  contents: read
+
+concurrency:
+  group: deploy-aks
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: azure
+    env:
+      RESOURCE_GROUP: ${{ vars.AKS_RESOURCE_GROUP || 'rg-atmosmonitor' }}
+      CLUSTER: ${{ vars.AKS_CLUSTER || 'aks-atmosmonitor' }}
+      LOCATION: ${{ vars.AKS_LOCATION || 'westeurope' }}
+      DNS_LABEL: ${{ vars.DNS_LABEL }}
+      GHCR_TOKEN: ${{ secrets.GHCR_TOKEN }}
+      GHCR_USER: ${{ github.repository_owner }}
+      ALERT_WEBHOOK_URL: ${{ secrets.ALERT_WEBHOOK_URL }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Azure login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: azure/setup-kubectl@v4
+
+      - name: Get cluster credentials
+        run: az aks get-credentials --resource-group "$RESOURCE_GROUP" --name "$CLUSTER" --overwrite-existing
+
+      - name: Deploy
+        run: scripts/deploy.sh azure "${{ inputs.image_tag }}"
+
+      - name: Smoke test
+        run: |
+          url="http://${DNS_LABEL}.${LOCATION}.cloudapp.azure.com"
+          echo "### Deployed to ${url}" >> "$GITHUB_STEP_SUMMARY"
+          for _ in $(seq 1 30); do
+            if curl -fsS "${url}/health" > /dev/null && curl -fsS "${url}/" | grep -q 'id="root"'; then
+              echo "backend healthy and frontend served behind the gateway"; exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::${url} did not become healthy"; exit 1

@@ -14,21 +14,32 @@ permissions:
   contents: read
 
 jobs:
-  terraform:
-    name: Terraform (${{ matrix.cloud }})
+  manifests:
+    name: Kubernetes manifests (${{ matrix.overlay }})
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        cloud: [azure, aws]
-    defaults:
-      run:
-        working-directory: terraform/${{ matrix.cloud }}
+        overlay: [local, azure]
     steps:
       - uses: actions/checkout@v4
-      - uses: hashicorp/setup-terraform@v3
-      - run: terraform fmt -check -recursive
-      - run: terraform init -backend=false -input=false
-      - run: terraform validate
+      - uses: azure/setup-kubectl@v4
+      - name: Install kubeconform
+        run: |
+          curl -sSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | tar -xz -C /usr/local/bin kubeconform
+      - name: Render and validate (Kubernetes schemas + KEDA CRDs)
+        run: |
+          kubectl kustomize k8s/overlays/${{ matrix.overlay }} > rendered.yaml
+          kubeconform -strict -summary \
+            -schema-location default \
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json' \
+            rendered.yaml k8s/jobs/migrate.yaml
+
+  scripts:
+    name: Shell scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck scripts/*.sh
 
   compose:
     name: Docker Compose config

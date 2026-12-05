@@ -3,15 +3,6 @@
 .env.*
 !.env.example
 
-# Terraform
-.terraform/
-*.tfstate
-*.tfstate.*
-*.tfvars
-!*.tfvars.example
-crash.log
-*.tfplan
-
 # Load test artefacts
 loadtest/devices.json
 loadtest/results/*
@@ -20,3 +11,6 @@ loadtest/results/*
 .DS_Store
 .vscode/
 .idea/
+
+# Generated per deploy by scripts/deploy.sh
+k8s/.deploy/

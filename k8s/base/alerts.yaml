@@ -1,0 +1,61 @@
+# alerts: consumes "alerts", de-duplicates with a cooldown, stores history in its own schema, sends webhooks.
+apiVersion: v1
+kind: Service
+metadata:
+  name: alerts
+spec:
+  selector:
+    app: alerts
+  ports:
+    - name: http
+      port: 3002
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alerts
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: alerts
+  template:
+    metadata:
+      labels:
+        app: alerts
+        tier: services
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: alerts
+          image: atmos-alerts
+          ports:
+            - name: http
+              containerPort: 3002
+          envFrom:
+            - configMapRef: { name: services-config }
+          env:
+            - name: PORT
+              value: "3002"
+            - name: RABBITMQ_URL
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: RABBITMQ_URL } }
+            - name: ALERTS_DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: ALERTS_DB_PASSWORD } }
+            - name: ALERT_WEBHOOK_URL
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: ALERT_WEBHOOK_URL, optional: true } }
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            httpGet: { path: /health/ready, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 20

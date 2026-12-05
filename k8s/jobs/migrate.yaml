@@ -1,0 +1,36 @@
+# Release job: database migrations, run by scripts/deploy.sh on every deploy (Jobs are immutable,
+# so the script deletes the previous one first). Retries while MySQL is still starting.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: migrate
+  namespace: atmosmonitor
+spec:
+  backoffLimit: 10
+  activeDeadlineSeconds: 900
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: core-job
+        tier: backend
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 82
+      containers:
+        - name: migrate
+          image: IMAGE # replaced by scripts/deploy.sh with the core image being deployed
+          args: ["php", "artisan", "migrate", "--force"]
+          envFrom:
+            - configMapRef: { name: core-config }
+            - configMapRef: { name: atmos-public }
+          env:
+            - name: APP_KEY
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: APP_KEY } }
+            - name: DB_PASSWORD
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: DB_PASSWORD } }
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { memory: 512Mi }

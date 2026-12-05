@@ -1,0 +1,44 @@
+# Non-secret configuration shared by the workloads.
+# Secrets (passwords, APP_KEY, internal token) live in the "atmos-secrets" Secret, created by scripts/deploy.sh.
+# The public URL lives in the "atmos-public" ConfigMap, set per environment.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: core-config
+data:
+  APP_NAME: AtmosMonitor
+  APP_ENV: production
+  APP_DEBUG: "false"
+  LOG_CHANNEL: stderr
+  LOG_LEVEL: info
+  DB_CONNECTION: mysql
+  DB_HOST: mysql
+  DB_PORT: "3306"
+  DB_DATABASE: atmosmonitor
+  DB_USERNAME: atmos
+  SESSION_DRIVER: database
+  CACHE_STORE: database
+  QUEUE_CONNECTION: database
+  INERTIA_SSR_ENABLED: "false"
+  RUN_MIGRATIONS: "false"
+  ATMOS_ALERTS_URL: http://alerts:3002
+  ATMOS_ALERTS_TIMEOUT: "2"
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: services-config
+data:
+  BROKER_DRIVER: rabbitmq
+  CORE_URL: http://core:8080
+  QUEUE_TELEMETRY: telemetry
+  QUEUE_ALERTS: alerts
+  LOG_PRETTY: "false"
+  DEVICE_RATE_LIMIT: "30"
+  PROCESSOR_CONCURRENCY: "10"
+  ALERT_AQI_THRESHOLD: "101"
+  ALERT_COOLDOWN_MINUTES: "60"
+  ALERTS_DB_HOST: mysql
+  ALERTS_DB_PORT: "3306"
+  ALERTS_DB_DATABASE: alerts
+  ALERTS_DB_USERNAME: alerts

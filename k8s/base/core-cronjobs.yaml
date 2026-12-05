@@ -1,0 +1,83 @@
+# Scheduled tasks as Kubernetes CronJobs, replacing `php artisan schedule:work` (times in UTC).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: sync
+spec:
+  schedule: "5 * * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app: core-job
+            tier: backend
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 82
+          containers:
+            - name: sync
+              image: atmosmonitor
+              args: ["php", "artisan", "atmos:sync"]
+              envFrom:
+                - configMapRef: { name: core-config }
+                - configMapRef: { name: atmos-public }
+              env:
+                - name: APP_KEY
+                  valueFrom: { secretKeyRef: { name: atmos-secrets, key: APP_KEY } }
+                - name: DB_PASSWORD
+                  valueFrom: { secretKeyRef: { name: atmos-secrets, key: DB_PASSWORD } }
+              resources:
+                requests: { cpu: 100m, memory: 256Mi }
+                limits: { memory: 512Mi }
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: prune
+spec:
+  schedule: "30 2 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 2
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 1800
+      template:
+        metadata:
+          labels:
+            app: core-job
+            tier: backend
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 82
+          containers:
+            - name: prune
+              image: atmosmonitor
+              args:
+                - php
+                - artisan
+                - model:prune
+                - --model=App\Models\AirQualityReading
+                - --model=App\Models\SensorReading
+              envFrom:
+                - configMapRef: { name: core-config }
+                - configMapRef: { name: atmos-public }
+              env:
+                - name: APP_KEY
+                  valueFrom: { secretKeyRef: { name: atmos-secrets, key: APP_KEY } }
+                - name: DB_PASSWORD
+                  valueFrom: { secretKeyRef: { name: atmos-secrets, key: DB_PASSWORD } }
+              resources:
+                requests: { cpu: 100m, memory: 256Mi }
+                limits: { memory: 512Mi }

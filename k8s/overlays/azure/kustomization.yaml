@@ -1,0 +1,38 @@
+# Azure Kubernetes Service. Images come from GHCR. scripts/deploy.sh pins the image tag,
+# gives the gateway a DNS label and creates the "atmos-public" ConfigMap with the public URL.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../base
+
+components:
+  - ../../components/keda
+
+images:
+  - name: atmosmonitor
+    newName: ghcr.io/hancie123/atmosmonitor
+    newTag: latest
+  - name: atmos-frontend
+    newName: ghcr.io/hancie123/atmos-frontend
+    newTag: latest
+  - name: atmos-gateway
+    newName: ghcr.io/hancie123/atmos-gateway
+    newTag: latest
+  - name: atmos-ingestion
+    newName: ghcr.io/hancie123/atmos-ingestion
+    newTag: latest
+  - name: atmos-processor
+    newName: ghcr.io/hancie123/atmos-processor
+    newTag: latest
+  - name: atmos-alerts
+    newName: ghcr.io/hancie123/atmos-alerts
+    newTag: latest
+
+patches:
+  - target: { kind: Service, name: gateway }
+    patch: |
+      - op: add
+        path: /metadata/annotations
+        value:
+          service.beta.kubernetes.io/azure-load-balancer-health-probe-request-path: /gateway/health

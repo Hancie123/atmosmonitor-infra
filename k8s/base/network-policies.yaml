@@ -1,0 +1,103 @@
+# Zero-trust networking inside the namespace: deny all ingress, then allow only the calls the design needs.
+# Enforced on AKS when the cluster has a network policy engine (scripts/aks-create.sh enables Azure network policy).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+spec:
+  podSelector: {}
+  policyTypes: ["Ingress"]
+---
+# The gateway accepts traffic from anywhere (the Azure load balancer).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-from-anywhere
+spec:
+  podSelector:
+    matchLabels: { app: gateway }
+  ingress:
+    - ports:
+        - port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: frontend-from-gateway
+spec:
+  podSelector:
+    matchLabels: { app: frontend }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: gateway } }
+      ports:
+        - port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ingestion-from-gateway
+spec:
+  podSelector:
+    matchLabels: { app: ingestion }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: gateway } }
+      ports:
+        - port: 3000
+---
+# core serves the gateway (public API) and the services (internal API).
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: core-from-gateway-and-services
+spec:
+  podSelector:
+    matchLabels: { app: core }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: gateway } }
+        - podSelector: { matchLabels: { app: ingestion } }
+        - podSelector: { matchLabels: { app: processor } }
+      ports:
+        - port: 8080
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: alerts-from-core
+spec:
+  podSelector:
+    matchLabels: { app: alerts }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: core } }
+      ports:
+        - port: 3002
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: mysql-from-backend
+spec:
+  podSelector:
+    matchLabels: { app: mysql }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { tier: backend } }
+        - podSelector: { matchLabels: { app: alerts } }
+      ports:
+        - port: 3306
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: rabbitmq-from-services
+spec:
+  podSelector:
+    matchLabels: { app: rabbitmq }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { tier: services } }
+      ports:
+        - port: 5672

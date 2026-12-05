@@ -1,0 +1,60 @@
+# processor: queue worker. Consumes "telemetry", persists through core, publishes "alerts".
+# Replicas compete on one queue; in the Azure overlay KEDA scales them on queue length.
+apiVersion: v1
+kind: Service
+metadata:
+  name: processor
+spec:
+  selector:
+    app: processor
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: processor
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: processor
+  template:
+    metadata:
+      labels:
+        app: processor
+        tier: services
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: processor
+          image: atmos-processor
+          ports:
+            - name: http
+              containerPort: 3001
+          envFrom:
+            - configMapRef: { name: services-config }
+          env:
+            - name: PORT
+              value: "3001"
+            - name: RABBITMQ_URL
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: RABBITMQ_URL } }
+            - name: ATMOS_INTERNAL_TOKEN
+              valueFrom: { secretKeyRef: { name: atmos-secrets, key: ATMOS_INTERNAL_TOKEN } }
+          resources:
+            requests: { cpu: 100m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+          readinessProbe:
+            httpGet: { path: /health/ready, port: http }
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: { path: /health, port: http }
+            initialDelaySeconds: 15
+            periodSeconds: 20
