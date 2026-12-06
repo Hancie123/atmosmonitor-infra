@@ -20,7 +20,10 @@ Each application repository builds and publishes its own images to GHCR. This re
 ## Architecture on the cluster
 
 ```
-Internet ──▶ Azure Load Balancer ──▶ Service gateway (LoadBalancer, http://<label>.<region>.cloudapp.azure.com)
+Internet ──▶ Azure Load Balancer ──▶ caddy (HTTPS, Let's Encrypt, https://<label>.<region>.cloudapp.azure.com)
+                                        │
+                                        ▼
+                                     Service gateway (ClusterIP)
                                         │  nginx routing
               ┌─────────────────────────┼──────────────────────────┬──────────────────────────┐
               ▼ everything else         ▼ /api/*, /sanctum/*       ▼ /api/v1/telemetry,device  ✕ /api/internal/*
@@ -47,6 +50,7 @@ CronJob sync (hourly) · CronJob prune (daily) · Job migrate (every deploy)
 | `ConfigMap` / `Secret` | 12-factor configuration. Secrets are generated in-cluster and never stored in Git |
 | Readiness and liveness probes | Traffic goes only to ready pods. Hung pods restart automatically |
 | `securityContext` | Non-root containers, no privilege escalation, read-only root filesystem for the NestJS services |
+| TLS edge (Caddy, Azure overlay) | HTTPS with automatic Let's Encrypt certificates, HSTS, HTTP → HTTPS redirect. `externalTrafficPolicy: Local` keeps real client IPs for the gateway's rate limit |
 
 ```
 k8s/
@@ -87,7 +91,7 @@ DNS_LABEL=atmos-<yourname> LOCATION=westeurope scripts/deploy.sh azure     # or:
 kubectl -n atmosmonitor exec -it deploy/core -- php artisan atmos:admin you@example.com
 ```
 
-The site is served at `http://atmos-<yourname>.westeurope.cloudapp.azure.com`. Point the ESP32 firmware's `ATMOS_API_URL` there too.
+The site is served at `https://atmos-<yourname>.westeurope.cloudapp.azure.com`. **Caddy** obtains a free Let's Encrypt certificate for that name on first start and renews it automatically. Plain HTTP redirects to HTTPS, except the device API (`/api/v1/telemetry`, `/api/v1/device`), which stays reachable over HTTP for existing ESP32 firmware. Point the firmware's `ATMOS_API_URL` at the same host.
 
 The first deploy generates `atmos-secrets` inside the cluster: APP_KEY, the database and RabbitMQ passwords, and the internal token. Later deploys keep it, because the database volumes depend on those passwords.
 
@@ -96,7 +100,7 @@ The first deploy generates `atmos-secrets` inside the cluster: APP_KEY, the data
 ```bash
 make aks-status                                   # pods, services, HPAs, the KEDA ScaledObject, CronJobs
 kubectl -n atmosmonitor logs -f deploy/processor
-make loadtest URL=http://atmos-<yourname>.westeurope.cloudapp.azure.com RPS=200
+make loadtest URL=https://atmos-<yourname>.westeurope.cloudapp.azure.com RPS=200
 kubectl -n atmosmonitor get pods -w               # the processor scales out as the queue grows
 ```
 
@@ -159,7 +163,7 @@ Measure p95 latency, throughput, queue depth, time to drain, and the processor's
 |---|---|---|
 | MySQL and RabbitMQ run **in the cluster** (StatefulSets on Azure Disk) | One portable set of manifests, everything is Kubernetes, lowest cost | Azure Database for MySQL Flexible Server and Azure Service Bus. The services already support Service Bus (`BROKER_DRIVER=servicebus`) |
 | Single MySQL and RabbitMQ replica | Coursework budget | Replicated MySQL (operator or managed) and a RabbitMQ cluster (Cluster Operator) |
-| HTTP only, on the Azure DNS label | No domain or certificate needed | AKS application routing add-on or ingress-nginx, with cert-manager and Let's Encrypt for HTTPS |
+| HTTPS by a single Caddy pod (Let's Encrypt, certificates on an Azure Disk) on the Azure DNS label | No domain, no extra cluster add-ons, automatic renewal | Your own domain with Application Gateway for Containers or a Gateway API controller plus cert-manager, multiple replicas, certificates in Key Vault |
 | Free-tier control plane, B-series nodes | Cheapest AKS configuration | Standard tier (uptime SLA), separate system and user node pools |
 | Shared internal bearer token | Simple, rotatable service-to-service auth | mTLS through a service mesh (Istio add-on) or workload identity |
 | Secrets generated into a Kubernetes Secret | No secret ever touches Git or CI logs | Azure Key Vault through the Secrets Store CSI driver |

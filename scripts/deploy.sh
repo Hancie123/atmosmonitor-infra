@@ -66,12 +66,21 @@ if [ "$OVERLAY" = "azure" ]; then
   : "${DNS_LABEL:?Set DNS_LABEL, a globally unique name for http://<DNS_LABEL>.<LOCATION>.cloudapp.azure.com}"
   : "${LOCATION:?Set LOCATION, the cluster region, e.g. westeurope}"
   HOST="${DNS_LABEL}.${LOCATION}.cloudapp.azure.com"
-  PUBLIC_URL="http://${HOST}"
+  PUBLIC_URL="https://${HOST}"
 
   kubectl -n "$NS" create configmap atmos-public \
     --from-literal=APP_URL="${PUBLIC_URL}" \
+    --from-literal=PUBLIC_HOST="${HOST}" \
     --from-literal=SANCTUM_STATEFUL_DOMAINS="${HOST}" \
+    --from-literal=SESSION_SECURE_COOKIE="true" \
     --dry-run=client -o yaml | kubectl apply -f -
+
+  # Earlier versions exposed the gateway itself as the public LoadBalancer. Remove that Service so
+  # its public IP and DNS label are released for Caddy (it is recreated as an internal ClusterIP).
+  if [ "$(kubectl -n "$NS" get service gateway -o jsonpath='{.spec.type}' 2> /dev/null)" = "LoadBalancer" ]; then
+    echo "Moving the public endpoint from the gateway to Caddy (HTTPS)..."
+    kubectl -n "$NS" delete service gateway --wait=true
+  fi
 
   cat >> "$WORK/kustomization.yaml" <<YAML
 images:
@@ -88,17 +97,24 @@ images:
   - name: ghcr.io/hancie123/atmos-alerts
     newTag: "${TAG}"
 patches:
-  - target: { kind: Service, name: gateway }
+  - target: { kind: Service, name: caddy }
     patch: |
       - op: add
-        path: /metadata/annotations/service.beta.kubernetes.io~1azure-dns-label-name
-        value: "${DNS_LABEL}"
+        path: /metadata/annotations
+        value:
+          service.beta.kubernetes.io/azure-dns-label-name: "${DNS_LABEL}"
 YAML
 else
   PUBLIC_URL="http://localhost:8080"
 fi
 
 kubectl apply -k "$WORK"
+
+# A moving tag such as "latest" does not change the pod spec, so restart to pull the newest images
+# and to pick up a changed atmos-public ConfigMap.
+if [ "$OVERLAY" = "azure" ] && [ "$TAG" = "latest" ]; then
+  kubectl -n "$NS" rollout restart deployment
+fi
 
 # --- Release job: migrations with the core image just deployed ----------------------------------
 CORE_IMAGE="$(kubectl -n "$NS" get deployment core -o jsonpath='{.spec.template.spec.containers[0].image}')"
@@ -112,11 +128,18 @@ if ! kubectl -n "$NS" wait --for=condition=complete job/migrate --timeout=600s; 
 fi
 
 # --- Wait for the rollout --------------------------------------------------------------------
-for workload in statefulset/mysql statefulset/rabbitmq deployment/core deployment/ingestion deployment/alerts deployment/frontend deployment/gateway; do
+workloads=(statefulset/mysql statefulset/rabbitmq deployment/core deployment/ingestion deployment/alerts deployment/frontend deployment/gateway)
+if [ "$OVERLAY" = "azure" ]; then
+  workloads+=(deployment/caddy)
+fi
+for workload in "${workloads[@]}"; do
   kubectl -n "$NS" rollout status "$workload" --timeout=300s
 done
 
 echo
 echo "AtmosMonitor is up at ${PUBLIC_URL}"
+if [ "$OVERLAY" = "azure" ]; then
+  echo "(The HTTPS certificate is issued within a minute or two of the DNS name pointing at the new IP.)"
+fi
 echo "Create the first admin:"
 echo "  kubectl -n ${NS} exec -it deploy/core -- php artisan atmos:admin you@example.com"

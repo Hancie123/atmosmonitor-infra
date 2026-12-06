@@ -1,0 +1,147 @@
+# TLS edge for AKS: Caddy obtains and renews a Let's Encrypt certificate for the public hostname
+# (http://<DNS_LABEL>.<region>.cloudapp.azure.com) and forwards everything to the gateway.
+#   https://host/...                     → gateway (HSTS)
+#   http://host/api/v1/telemetry|device  → gateway (plain HTTP kept for ESP32 firmware)
+#   http://host/...                      → 308 redirect to https
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: caddy-config
+data:
+  Caddyfile: |
+    {
+        # No ACME account email: certificates are issued without contact details.
+        admin off
+    }
+
+    https://{$PUBLIC_HOST} {
+        header Strict-Transport-Security "max-age=31536000"
+        reverse_proxy gateway.atmosmonitor.svc.cluster.local:80
+    }
+
+    http://{$PUBLIC_HOST} {
+        @device path /api/v1/telemetry /api/v1/device
+        handle @device {
+            reverse_proxy gateway.atmosmonitor.svc.cluster.local:80
+        }
+        handle {
+            redir https://{host}{uri} 308
+        }
+    }
+---
+# Certificates and the ACME account survive restarts (avoids Let's Encrypt rate limits).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: caddy-data
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: caddy
+spec:
+  type: LoadBalancer
+  # Keep the real client IP (no SNAT), so the gateway's per-IP rate limit sees actual clients.
+  externalTrafficPolicy: Local
+  selector:
+    app: caddy
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+    - name: https
+      port: 443
+      targetPort: https
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: caddy
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate # one pod owns the certificate volume (ReadWriteOnce)
+  selector:
+    matchLabels:
+      app: caddy
+  template:
+    metadata:
+      labels:
+        app: caddy
+        tier: edge
+    spec:
+      containers:
+        - name: caddy
+          image: caddy:2.11-alpine
+          args: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+          ports:
+            - name: http
+              containerPort: 80
+            - name: https
+              containerPort: 443
+          env:
+            - name: PUBLIC_HOST
+              valueFrom: { configMapKeyRef: { name: atmos-public, key: PUBLIC_HOST } }
+          resources:
+            requests: { cpu: 50m, memory: 64Mi }
+            limits: { memory: 256Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_BIND_SERVICE"]
+          readinessProbe:
+            tcpSocket: { port: https }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: https }
+            initialDelaySeconds: 15
+            periodSeconds: 30
+          volumeMounts:
+            - name: config
+              mountPath: /etc/caddy
+              readOnly: true
+            - name: data
+              mountPath: /data
+            - name: runtime
+              mountPath: /config
+      volumes:
+        - name: config
+          configMap:
+            name: caddy-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: caddy-data
+        - name: runtime
+          emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: caddy-from-anywhere
+spec:
+  podSelector:
+    matchLabels: { app: caddy }
+  ingress:
+    - ports:
+        - port: 80
+        - port: 443
+---
+# On Azure the gateway is internal: only Caddy reaches it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: gateway-from-caddy
+spec:
+  podSelector:
+    matchLabels: { app: gateway }
+  ingress:
+    - from:
+        - podSelector: { matchLabels: { app: caddy } }
+      ports:
+        - port: 8080

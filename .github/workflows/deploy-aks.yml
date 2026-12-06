@@ -55,7 +55,7 @@ jobs:
 
       - name: Smoke test
         run: |
-          url="http://${DNS_LABEL}.${LOCATION}.cloudapp.azure.com"
+          url="https://${DNS_LABEL}.${LOCATION}.cloudapp.azure.com"
           echo "### Deployed to ${url}" >> "$GITHUB_STEP_SUMMARY"
           for _ in $(seq 1 30); do
             if curl -fsS "${url}/health" > /dev/null && curl -fsS "${url}/" | grep -q 'id="root"'; then

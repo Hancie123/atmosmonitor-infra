@@ -1,10 +1,12 @@
-# Azure Kubernetes Service. Images come from GHCR. scripts/deploy.sh pins the image tag,
-# gives the gateway a DNS label and creates the "atmos-public" ConfigMap with the public URL.
+# Azure Kubernetes Service. Images come from GHCR. Caddy terminates HTTPS (Let's Encrypt) in front
+# of the gateway. scripts/deploy.sh pins the image tag, gives Caddy's public IP a DNS label and
+# creates the "atmos-public" ConfigMap with the public URL.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
 resources:
   - ../../base
+  - caddy.yaml
 
 components:
   - ../../components/keda
@@ -30,9 +32,17 @@ images:
     newTag: latest
 
 patches:
+  # The gateway is internal on Azure; Caddy is the public entry point.
   - target: { kind: Service, name: gateway }
     patch: |
-      - op: add
-        path: /metadata/annotations
-        value:
-          service.beta.kubernetes.io/azure-load-balancer-health-probe-request-path: /gateway/health
+      - op: replace
+        path: /spec/type
+        value: ClusterIP
+  # Replace the base "gateway from anywhere" policy with "gateway from Caddy only" (caddy.yaml).
+  - target: { kind: NetworkPolicy, name: gateway-from-anywhere }
+    patch: |
+      $patch: delete
+      apiVersion: networking.k8s.io/v1
+      kind: NetworkPolicy
+      metadata:
+        name: gateway-from-anywhere
